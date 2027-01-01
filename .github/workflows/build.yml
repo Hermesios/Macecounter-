@@ -1,0 +1,155 @@
+package com.example.macecounter;
+
+import com.mojang.serialization.Codec;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.core.particles.SimpleParticleType;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.item.Items;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+public class MaceCounter implements ModInitializer {
+    private static final Set<Integer> MILESTONES =
+            Set.of(1, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100);
+
+    // One unique message for each of hits 1 to 100
+    private static final String[] MESSAGES = {
+            "First blood!", "Double tap", "Hat trick", "Four on the floor", "High five!",
+            "Six pack", "Lucky seven", "Great eight", "Cloud nine", "Perfect ten!",
+            "Turned up to eleven", "A dozen dents", "Unlucky for them", "Fortnight of fury", "Fifteen minutes of fame",
+            "Sweet sixteen", "Dancing bonker", "Old enough to smash", "Last of the teens", "Twenty thumps!",
+            "Key to the mace", "Catch this, too", "Skull rattler", "Round the clock", "Quarter century",
+            "Alphabet of pain", "Bone cruncher", "Gravity's friend", "Leap of faith", "Thirty and dirty",
+            "Flavor of the month", "Full set of teeth", "Double trouble", "Pancake maker", "Ground pounder",
+            "Full circle swing", "Fever pitch", "Sky diver", "Nearly forty", "Forty winks for them",
+            "Life of the party", "The answer is mace", "Meteor strike", "Thunder thumper", "Halfway to ninety",
+            "Crater creator", "Prime smasher", "Heavy hitter", "Gold rush", "Half a hundred!",
+            "Area 51 cleared", "Full deck dealt", "Wind charged up", "Creeper flattener", "Speed limit smasher",
+            "Comet crash", "Variety pack", "Earth shaker", "One minute to legend", "Sixty second smasher",
+            "Density rising", "Breach the wall", "Mob's worst nightmare", "Checkmate squares", "Retirement? Never",
+            "Route 66 rumble", "Lucky double seven", "Zombie tenderiser", "Nice and crunchy", "Seventy strong",
+            "Sky hammer", "Deck of destruction", "Anvil's cousin", "Unstoppable force", "Diamond jubilee",
+            "Trombone of doom", "Twin hammers", "Infinity swinger", "Almost eighty", "Eighty, mighty!",
+            "Nine squared", "Titan toppler", "Primed to pummel", "Warden watch out", "Shockwave surfer",
+            "Mace ace", "Dragon rattler", "Double infinity", "Final countdown", "Ninety nightmares",
+            "Ten to go", "Nine to go", "Eight to go", "Seven to go", "Six to go",
+            "Five to go", "Four to go", "Three to go", "One swing away", "MACE LEGEND!",
+    };
+
+    // Saved with the player, and kept after death
+    private static final AttachmentType<Integer> HITS = AttachmentRegistry.create(
+            Identifier.fromNamespaceAndPath("macecounter", "hits"),
+            builder -> builder.persistent(Codec.INT).copyOnDeath());
+
+    private static final Map<UUID, Animation> ACTIVE = new HashMap<>();
+
+    private static class Animation {
+        final ServerPlayer player;
+        final int milestone;
+        int age = 0;
+
+        Animation(ServerPlayer player, int milestone) {
+            this.player = player;
+            this.milestone = milestone;
+        }
+    }
+
+    @Override
+    public void onInitialize() {
+        // Hits the mob survives
+        ServerLivingEntityEvents.AFTER_DAMAGE.register((entity, source, base, taken, blocked) -> {
+            if (!blocked && entity.isAlive()) countHit(entity, source);
+        });
+        // Killing blows
+        ServerLivingEntityEvents.AFTER_DEATH.register(MaceCounter::countHit);
+
+        ServerTickEvents.END_SERVER_TICK.register(server ->
+                ACTIVE.values().removeIf(MaceCounter::tick));
+    }
+
+    private static void countHit(LivingEntity target, DamageSource source) {
+        if (!(target instanceof Mob)) return;
+        if (!(source.getDirectEntity() instanceof ServerPlayer player)) return;
+        if (!player.getMainHandItem().is(Items.MACE)) return;
+
+        int hits = player.getAttachedOrElse(HITS, 0) + 1;
+        player.setAttached(HITS, hits);
+        player.sendOverlayMessage(Component.literal(hits <= MESSAGES.length
+                ? "Hit " + hits + ": " + MESSAGES[hits - 1]
+                : "Mace hits: " + hits));
+
+        if (MILESTONES.contains(hits)) start(player, hits);
+    }
+
+    private static void start(ServerPlayer player, int hits) {
+        String title = hits == 100 ? "§6§lMACE LEGEND" : "§e§l" + hits + (hits == 1 ? " MACE!" : " MACES!");
+        String subtitle = "§f" + MESSAGES[hits - 1];
+
+        player.connection.send(new ClientboundSetTitlesAnimationPacket(5, 40, 10));
+        player.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal(subtitle)));
+        player.connection.send(new ClientboundSetTitleTextPacket(Component.literal(title)));
+
+        ServerLevel level = player.level();
+        level.playSound(null, player.getX(), player.getY(), player.getZ(),
+                hits >= 50 ? SoundEvents.UI_TOAST_CHALLENGE_COMPLETE : SoundEvents.PLAYER_LEVELUP,
+                SoundSource.PLAYERS, 1.0f, 1.0f);
+
+        ACTIVE.put(player.getUUID(), new Animation(player, hits));
+    }
+
+    // Returns true when the animation is finished
+    private static boolean tick(Animation a) {
+        if (a.player.isRemoved()) return true;
+
+        int duration = a.milestone == 100 ? 100 : 40;
+        SimpleParticleType particle =
+                a.milestone >= 80 ? ParticleTypes.SOUL_FIRE_FLAME
+              : a.milestone >= 50 ? ParticleTypes.FLAME
+              : a.milestone >= 20 ? ParticleTypes.END_ROD
+              : ParticleTypes.HAPPY_VILLAGER;
+
+        // Higher milestones get more spiral arms
+        int arms = a.milestone >= 80 ? 4 : a.milestone >= 50 ? 3 : a.milestone >= 20 ? 2 : 1;
+        ServerLevel level = a.player.level();
+
+        for (int i = 0; i < arms; i++) {
+            double angle = a.age * 0.35 + i * Math.PI * 2 / arms;
+            double height = (a.age % 40) / 40.0 * 2.5;
+            level.sendParticles(particle,
+                    a.player.getX() + Math.cos(angle) * 1.2,
+                    a.player.getY() + height,
+                    a.player.getZ() + Math.sin(angle) * 1.2,
+                    3, 0.03, 0.03, 0.03, 0.0);
+        }
+
+        // 100 finale: bursts overhead
+        if (a.milestone == 100 && a.age % 20 == 0) {
+            level.sendParticles(ParticleTypes.TOTEM_OF_UNDYING,
+                    a.player.getX(), a.player.getY() + 2.5, a.player.getZ(),
+                    150, 0.5, 0.5, 0.5, 0.5);
+            level.playSound(null, a.player.getX(), a.player.getY(), a.player.getZ(),
+                    SoundEvents.TOTEM_USE, SoundSource.PLAYERS, 0.7f, 1.0f);
+        }
+
+        return ++a.age >= duration;
+    }
+}
